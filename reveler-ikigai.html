@@ -96,11 +96,12 @@ body{font-family:"Poppins",sans-serif;background:var(--bg);color:var(--dark);min
 
 /* IDEAS (mots-clés dans les cercles) */
 .ideas-block{display:flex;flex-direction:column;gap:7px;margin-top:8px;}
-.idea-row{display:flex;align-items:center;gap:10px;}
+.idea-row{display:flex;align-items:flex-start;gap:10px;}
+.idea-row .idea-num{padding-top:9px;}
 .idea-num{font-size:0.78rem;font-weight:600;color:var(--mid);min-width:18px;}
-.idea-row input{flex:1;border:none;border-bottom:1.5px solid var(--border);padding:7px 2px;font-family:"Poppins",sans-serif;font-size:0.88rem;background:none;color:var(--dark);transition:border-color 0.2s;}
-.idea-row input:focus{outline:none;}
-.idea-row input::placeholder{font-size:0.75rem;font-style:italic;color:#b0a090;}
+.idea-row textarea{flex:1;min-width:0;resize:none;overflow:hidden;min-height:0;line-height:1.4;border:none;border-bottom:1.5px solid var(--border);padding:7px 2px;font-family:"Poppins",sans-serif;font-size:0.88rem;background:none;color:var(--dark);transition:border-color 0.2s;}
+.idea-row textarea:focus{outline:none;}
+.idea-row textarea::placeholder{font-size:0.75rem;font-style:italic;color:#b0a090;}
 input::placeholder{font-size:0.75rem;font-style:italic;color:#b0a090;}
 textarea::placeholder{font-size:0.78rem;font-style:italic;color:#b0a090;}
 .ideas-challenge{font-size:0.75rem;color:var(--mid);text-align:right;margin-top:6px;font-style:italic;}
@@ -117,10 +118,14 @@ textarea:focus{outline:none;border-color:var(--teal);box-shadow:0 0 0 3px rgba(0
 
 /* MÉTIERS dans les interbulles */
 .metiers-block{display:flex;flex-direction:column;gap:6px;margin-top:8px;}
-.metier-row{display:flex;align-items:center;gap:10px;}
+.metier-row{display:flex;align-items:flex-start;gap:10px;}
+.metier-row .idea-num{padding-top:9px;}
 .metier-num{font-size:0.78rem;font-weight:700;min-width:22px;}
-.metier-row input{flex:1;border:none;border-bottom:1.5px solid var(--border);padding:8px 2px;font-family:"Poppins",sans-serif;font-size:0.9rem;background:none;color:var(--dark);transition:border-color 0.2s;}
-.metier-row input:focus{outline:none;}
+.metier-row textarea{flex:1;min-width:0;resize:none;overflow:hidden;min-height:0;line-height:1.4;border:none;border-bottom:1.5px solid var(--border);padding:8px 2px;font-family:"Poppins",sans-serif;font-size:0.9rem;background:none;color:var(--dark);transition:border-color 0.2s;}
+.metier-row textarea:focus{outline:none;}
+.ik-locked #step-panel,.ik-locked #exp-notes{pointer-events:none;opacity:.55;}
+#load-error{position:sticky;top:0;z-index:999;background:#fdecea;color:#8a1f11;border-bottom:2px solid #e57368;padding:10px 14px;font-size:.85rem;line-height:1.5;text-align:center;}
+#load-error button{margin-left:8px;padding:4px 12px;border-radius:8px;border:1.5px solid #8a1f11;background:#fff;color:#8a1f11;font-weight:600;cursor:pointer;}
 .metiers-challenge{font-size:0.8rem;font-weight:600;margin-bottom:6px;}
 
 /* GUIDES */
@@ -549,11 +554,16 @@ const ALL_FIELDS=[
   'ikigai-sentence','ik-q1','ik-q2','ik-q3','exp-notes'
 ];
 
-// SAVE
+// ============ SAUVEGARDE SÉCURISÉE ============
 let saveTimer=null;
 const fieldCache={};
-// Pré-charger fieldCache depuis localStorage (fallback si Supabase indisponible ou chargement lent)
-try{ALL_FIELDS.forEach(id=>{const v=localStorage.getItem('ik_'+id);if(v!=null)fieldCache[id]=v;});}catch(e){}
+let isAdmin=false;          // lecture seule : ne jamais écrire
+let loadOk=false;           // on n'écrit rien tant que les réponses existantes n'ont pas été relues
+let remoteBase={};          // dernier état connu de Supabase pour ce client
+let sb=db;
+let pushing=false,pushAgain=false;
+const keyOf=id=>id.replace(/-/g,'_');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function setSave(s){
   const dot=document.getElementById('save-dot');
   const lbl=document.getElementById('save-label');
@@ -561,37 +571,92 @@ function setSave(s){
   dot.className='save-dot '+s;
   if(lbl)lbl.textContent=s==='saving'?'Sauvegarde…':s==='saved'?'Sauvegardé ✓':'';
 }
-function lsSet(id,val){try{if(val)localStorage.setItem('ik_'+id,val);else localStorage.removeItem('ik_'+id);}catch(e){}}
-function lsGet(id){try{return localStorage.getItem('ik_'+id)||'';}catch(e){return '';}}
+// Brouillon local : une clé PAR CLIENT (plus de mélange entre personnes sur un même appareil)
+function lsKey(id){return 'ik_'+currentClientId+'_'+id;}
+function lsSet(id,val){try{if(!currentClientId)return;if(val)localStorage.setItem(lsKey(id),val);else localStorage.removeItem(lsKey(id));}catch(e){}}
+function lsGet(id){try{if(!currentClientId)return '';return localStorage.getItem(lsKey(id))||'';}catch(e){return '';}}
 function autoResize(el){el.style.height='auto';el.style.height=(el.scrollHeight+2)+'px';}
-function scheduleSave(){setSave('saving');clearTimeout(saveTimer);saveTimer=setTimeout(doSave,800);}
+function canWrite(){return !!db&&!!currentClientId&&loadOk&&!IS_ADMIN&&!isAdmin;}
+function scheduleSave(){if(!canWrite())return;setSave('saving');clearTimeout(saveTimer);saveTimer=setTimeout(doSave,800);}
 
-// Sauvegarde forcée avant impression (Ctrl+P / Enregistrer en PDF)
-window.addEventListener('beforeprint',()=>{if(currentClientId){clearTimeout(saveTimer);doSave();}});
+function currentValue(id){const el=document.getElementById(id);if(el)return el.value;return fieldCache[id];}
+function collectData(){
+  const d={};
+  ALL_FIELDS.forEach(id=>{const v=currentValue(id);if(v!==undefined&&v!==null&&v!=='')d[keyOf(id)]=v;});
+  return d;
+}
+function hasContent(d){return Object.keys(d||{}).some(k=>k!=='current_step'&&String(d[k]).trim()!=='');}
+// Champs modifiés par CE navigateur depuis le dernier état connu de Supabase
+function changedFields(){
+  const cur=collectData(),ch={};
+  ALL_FIELDS.forEach(id=>{const k=keyOf(id);const c=cur[k]||'',b=remoteBase[k]||'';if(c!==b)ch[k]=c;});
+  return ch;
+}
+function hasPending(){return Object.keys(changedFields()).length>0;}
+function applyChanges(target,ch){Object.entries(ch).forEach(([k,v])=>{if(v==='')delete target[k];else target[k]=v;});return target;}
 
-// Sauvegarde forcée quand le client quitte la page
-window.addEventListener('beforeunload',()=>{
-  if(!currentClientId||!db)return;
-  const dataObj={current_step:currentStep};
-  ALL_FIELDS.forEach(id=>{const el=document.getElementById(id);const val=el?el.value:(fieldCache[id]||'');if(val!==''&&val!=null)dataObj[id.replace(/-/g,'_')]=val;});
-  const payload=JSON.stringify([{client_id:currentClientId,module:MODULE,data:dataObj,updated_at:new Date().toISOString()}]);
-  try{fetch(`${SUPABASE_URL}/rest/v1/reveler_responses?on_conflict=client_id,module`,{method:'POST',keepalive:true,headers:{'apikey':SUPABASE_KEY,'Authorization':'Bearer '+SUPABASE_KEY,'Content-Type':'application/json','Prefer':'resolution=merge-duplicates'},body:payload});}catch(e){}
-});
-async function doSave(){
-  if(!db||!currentClientId){setSave('');return;}
-  const dataObj={current_step:currentStep};
-  ALL_FIELDS.forEach(id=>{
-    const el=document.getElementById(id);
-    const val=el?el.value:(fieldCache[id]||'');
-    if(val!==''&&val!=null)dataObj[id.replace(/-/g,'_')]=val;
-  });
-  const row={client_id:currentClientId,module:MODULE,updated_at:new Date().toISOString(),data:dataObj};
+async function fetchRemote(clientId){
+  if(!db)return{ok:false};
   try{
-    const{error}=await db.from('reveler_responses').upsert(row,{onConflict:'client_id,module'});
-    if(error){console.error('[SAVE ERROR]',error.message);setSave('');}
-    else{setSave('saved');}
+    const{data,error}=await db.from('reveler_responses').select('*').eq('client_id',clientId).eq('module',MODULE).maybeSingle();
+    if(error)return{ok:false};
+    return{ok:true,data:data?(data.data||{}):null};
+  }catch(e){return{ok:false};}
+}
+async function listClients(){
+  try{const{data}=await db.from('reveler_responses').select('client_id,updated_at').eq('module',MODULE).order('updated_at',{ascending:false});return data||[];}catch(e){return[];}
+}
+
+async function pushToSupabase(){
+  if(!canWrite()){setSave('');return;}
+  cacheActiveZone();
+  const changed=changedFields();
+  if(!Object.keys(changed).length){setSave('saved');return;}
+  const r=await fetchRemote(currentClientId);          // on relit le plus récent avant d'écrire
+  if(!r.ok){setSave('');return;}
+  const merged=applyChanges(Object.assign({},r.data||{}),changed);
+  merged.current_step=currentStep;
+  if(!hasContent(merged)){setSave('');return;}         // jamais de ligne vide qui écrase des réponses
+  try{
+    const{error}=await db.from('reveler_responses').upsert({client_id:currentClientId,module:MODULE,updated_at:new Date().toISOString(),data:merged},{onConflict:'client_id,module'});
+    if(error){console.error('[SAVE ERROR]',error.message);setSave('');return;}
+    remoteBase=applyChanges(Object.assign({},remoteBase),changed);
+    setSave('saved');
+    scheduleBackup();
   }catch(e){console.error('[SAVE EXCEPTION]',e);setSave('');}
 }
+async function doSave(){
+  if(pushing){pushAgain=true;return;}
+  pushing=true;
+  try{await pushToSupabase();}finally{pushing=false;if(pushAgain){pushAgain=false;doSave();}}
+}
+
+// Sauvegarde à la fermeture / impression : uniquement s'il y a des modifications non envoyées
+function flushOnExit(){
+  if(!canWrite())return;
+  cacheActiveZone();
+  const changed=changedFields();
+  if(!Object.keys(changed).length)return;
+  const merged=applyChanges(Object.assign({},remoteBase),changed);
+  merged.current_step=currentStep;
+  if(!hasContent(merged))return;
+  const payload=JSON.stringify([{client_id:currentClientId,module:MODULE,data:merged,updated_at:new Date().toISOString()}]);
+  try{fetch(`${SUPABASE_URL}/rest/v1/reveler_responses?on_conflict=client_id,module`,{method:'POST',keepalive:true,headers:{'apikey':SUPABASE_KEY,'Authorization':'Bearer '+SUPABASE_KEY,'Content-Type':'application/json','Prefer':'resolution=merge-duplicates'},body:payload});}catch(e){}
+}
+window.addEventListener('beforeunload',flushOnExit);
+window.addEventListener('pagehide',flushOnExit);
+window.addEventListener('beforeprint',()=>{if(canWrite()&&hasPending()){clearTimeout(saveTimer);doSave();}});
+
+// Bannière si les réponses n'ont pas pu être relues : champs verrouillés, rien n'est écrit
+function setLoadError(on){
+  document.body.classList.toggle('ik-locked',!!on||!loadOk);
+  let bar=document.getElementById('load-error');
+  if(on){
+    if(!bar){bar=document.createElement('div');bar.id='load-error';bar.innerHTML='Impossible de retrouver tes réponses pour le moment (connexion ?). Rien n\'a été modifié ni effacé. <button type="button" onclick="retryLoad()">Réessayer</button>';document.body.insertBefore(bar,document.body.firstChild);}
+  }else if(bar){bar.remove();}
+}
+function retryLoad(){loadData();}
+
 function applyDataAndShow(sourceCache){
   // Vérifie si des données existent (fieldCache ou sourceCache)
   const hasData=ALL_FIELDS.some(id=>(sourceCache&&sourceCache[id]&&sourceCache[id].trim())||(fieldCache[id]&&fieldCache[id].trim())||(lsGet(id)&&lsGet(id).trim()));
@@ -616,25 +681,32 @@ function applyDataAndShow(sourceCache){
 }
 async function loadData(){
   if(IS_ADMIN){loadAdmin();return;}
-  // Restaurer depuis localStorage d'abord (affichage immédiat sans attendre Supabase)
+  loadOk=false;
+  document.body.classList.add('ik-locked');
+  // brouillon local de CE client uniquement : affichage immédiat, champs verrouillés
+  ALL_FIELDS.forEach(id=>{const v=lsGet(id);if(v)fieldCache[id]=v;});
   applyDataAndShow(null);
-  if(!db||!currentClientId)return;
-  try{
-    const{data}=await db.from('reveler_responses').select('*').eq('client_id',currentClientId).eq('module',MODULE).maybeSingle();
-    if(!data)return;
-    const d=data.data||data; // support ancien format colonnes et nouveau format {data:{...}}
+  if(!db||!currentClientId){setLoadError(true);return;}
+  let r=await fetchRemote(currentClientId);
+  if(!r.ok){await sleep(1500);r=await fetchRemote(currentClientId);}
+  if(!r.ok){setLoadError(true);return;}
+  const d=r.data;
+  remoteBase={};
+  if(d)ALL_FIELDS.forEach(id=>{const k=keyOf(id);if(d[k]!=null&&d[k]!=='')remoteBase[k]=d[k];});
+  if(hasContent(remoteBase)){
+    // Supabase fait foi : il remplace le brouillon local
     ALL_FIELDS.forEach(id=>{
-      const key=id.replace(/-/g,'_');
-      if(d[key]!=null){
-        fieldCache[id]=d[key];
-        lsSet(id,d[key]);
-        const el=document.getElementById(id);
-        if(el)el.value=d[key];
-      }
+      const v=remoteBase[keyOf(id)]||'';
+      fieldCache[id]=v;lsSet(id,v);
+      const el=document.getElementById(id);if(el)el.value=v;
     });
-    // Ré-appliquer après chargement Supabase
-    applyDataAndShow(d);
-  }catch(e){}
+  }
+  // sinon (aucune réponse en ligne) : le brouillon de ce client est conservé puis envoyé ci-dessous
+  loadOk=true;
+  setLoadError(false);
+  document.body.classList.remove('ik-locked');
+  applyDataAndShow(d||null);
+  if(hasPending())scheduleSave();else if(hasContent(remoteBase))scheduleBackup();
 }
 let adminAllData=[];
 async function loadAdmin(){
@@ -647,7 +719,7 @@ async function loadAdmin(){
     // Menu déroulant clients
     const options=data.map(r=>{
       const dt=r.updated_at?new Date(r.updated_at).toLocaleDateString('fr-FR'):'–';
-      return `<option value="${r.client_id}">${r.client_id} — ${dt}</option>`;
+      return `<option value="${String(r.client_id).replace(/"/g,'&quot;')}">${String(r.client_id).replace(/</g,'&lt;')} — ${dt}</option>`;
     }).join('');
     document.getElementById('admin-content').innerHTML=`
       <div style="margin-bottom:14px;">
@@ -667,33 +739,36 @@ function showAdminClient(clientId){
   const r=adminAllData.find(x=>x.client_id===clientId);
   if(!r){detail.innerHTML='<p>Introuvable.</p>';return;}
 
+  const D=r.data||{};
+  const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const zones=[
-    {key:'aime',label:"Ce que j'aime",ids:['aime_1','aime_2','aime_3','aime_4','aime_5'],color:'#009aa1'},
-    {key:'doue',label:"Ce pour quoi je suis doué(e)",ids:['doue_1','doue_2','doue_3','doue_4','doue_5'],color:'#c0508a'},
-    {key:'monde',label:"Ce dont le monde a besoin",ids:['monde_1','monde_2','monde_3','monde_4','monde_5'],color:'#c05030'},
-    {key:'paye',label:"Ce pour quoi je peux être payé(e)",ids:['paye_1','paye_2','paye_3','paye_4','paye_5'],color:'#c08010'},
-    {key:'passion',label:"PASSION",ids:['passion_1','passion_2','passion_3','passion_4','passion_5'],color:'#6a5aaa'},
-    {key:'mission',label:"MISSION",ids:['mission_1','mission_2','mission_3','mission_4','mission_5'],color:'#007a80'},
-    {key:'profession',label:"PROFESSION",ids:['profession_1','profession_2','profession_3','profession_4','profession_5'],color:'#a03070'},
-    {key:'vocation',label:"VOCATION",ids:['vocation_1','vocation_2','vocation_3','vocation_4','vocation_5'],color:'#903020'},
+    {label:"Ce que j'aime",ids:['c1_1','c1_2','c1_3','c1_4','c1_5','bs_aime'],color:'#009aa1'},
+    {label:"Ce pour quoi je suis doué(e)",ids:['c2_1','c2_2','c2_3','c2_4','c2_5','bs_doue'],color:'#c0508a'},
+    {label:"Ce dont le monde a besoin",ids:['c3_1','c3_2','c3_3','c3_4','c3_5','bs_monde'],color:'#c05030'},
+    {label:"Ce pour quoi je peux être payé(e)",ids:['c4_1','c4_2','c4_3','c4_4','c4_5','bs_paye'],color:'#c08010'},
+    {label:"PASSION",ids:['mp1','mp2','mp3','mp4','mp5'],color:'#6a5aaa'},
+    {label:"MISSION",ids:['mm1','mm2','mm3','mm4','mm5'],color:'#007a80'},
+    {label:"PROFESSION",ids:['mpr1','mpr2','mpr3','mpr4','mpr5'],color:'#a03070'},
+    {label:"VOCATION",ids:['mv1','mv2','mv3','mv4','mv5'],color:'#903020'},
   ];
 
   let h=`<div style="border-top:2px solid var(--border);padding-top:14px;margin-top:4px;">`;
   zones.forEach(z=>{
-    const items=z.ids.map(id=>r[id]).filter(v=>v&&v.trim());
+    const items=z.ids.map(id=>D[id]).filter(v=>v&&String(v).trim());
     if(!items.length)return;
     h+=`<div style="margin-bottom:12px;">
       <div style="font-size:0.75rem;font-weight:700;color:${z.color};text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px;">${z.label}</div>
-      <ul style="margin:0;padding-left:18px;">${items.map(v=>`<li style="font-size:0.85rem;line-height:1.6;">${v}</li>`).join('')}</ul>
+      <ul style="margin:0;padding-left:18px;">${items.map(v=>`<li style="font-size:0.85rem;line-height:1.6;">${esc(v)}</li>`).join('')}</ul>
     </div>`;
   });
   // Ikigaï sentence
-  if(r.ikigai_sentence){
+  if(D.ikigai_sentence){
     h+=`<div style="margin-top:12px;padding:12px 16px;background:#fef8e7;border-left:4px solid #c47d0e;border-radius:0 8px 8px 0;">
       <div style="font-size:0.72rem;font-weight:700;color:#c47d0e;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px;">🌸 Mon Ikigaï</div>
-      <div style="font-size:0.88rem;color:#7a4e00;line-height:1.6;">${r.ikigai_sentence}</div>
+      <div style="font-size:0.88rem;color:#7a4e00;line-height:1.6;">${esc(D.ikigai_sentence)}</div>
     </div>`;
   }
+  [['ik_q1','Fil conducteur'],['ik_q2','Comment je formule mon ikigaï'],['ik_q3','Les idées qui m\'inspirent le plus'],['exp_notes','Mes réflexions']].forEach(([k,l])=>{if(D[k]&&String(D[k]).trim())h+=`<div style="margin-top:10px;font-size:0.85rem;line-height:1.6;"><b>${l}</b><br>${esc(D[k])}</div>`;});
   h+=`</div>`;
   detail.innerHTML=h||'<p style="color:var(--mid);font-size:0.85rem;">Aucune réponse enregistrée pour ce client.</p>';
 }
@@ -837,11 +912,11 @@ function renderZoneBar(){
 }
 
 function makeKeywords(ids,placeholders,color){
-  return ids.map((id,i)=>`<div class="idea-row"><span class="idea-num">${i+1}.</span><input type="text" id="${id}" placeholder="${placeholders[i]||'Thème, compétence…'}" style="border-bottom-color:${color}44;" onfocus="this.style.borderBottomColor='${color}'" onblur="this.style.borderBottomColor='${color}44'" oninput="fieldCache['${id}']=this.value;lsSet('${id}',this.value);updateSVGTexts();scheduleSave();"/></div>`).join('');
+  return ids.map((id,i)=>`<div class="idea-row"><span class="idea-num">${i+1}.</span><textarea rows="1" id="${id}" placeholder="${placeholders[i]||'Thème, compétence…'}" onkeydown="if(event.key==='Enter')event.preventDefault()" style="border-bottom-color:${color}44;" onfocus="this.style.borderBottomColor='${color}'" onblur="this.style.borderBottomColor='${color}44'" oninput="fieldCache['${id}']=this.value;lsSet('${id}',this.value);autoResize(this);updateSVGTexts();scheduleSave();"></textarea></div>`).join('');
 }
 
 function makeMetiers(ids,color){
-  return ids.map((id,i)=>`<div class="idea-row"><span class="idea-num" style="color:${color};">${i+1}.</span><input type="text" id="${id}" placeholder="Idée de métier ou projet…" style="border-bottom-color:${color}44;" onfocus="this.style.borderBottomColor='${color}'" onblur="this.style.borderBottomColor='${color}44'" oninput="fieldCache['${id}']=this.value;lsSet('${id}',this.value);updateSVGTexts();scheduleSave();"/></div>`).join('');
+  return ids.map((id,i)=>`<div class="idea-row"><span class="idea-num" style="color:${color};">${i+1}.</span><textarea rows="1" id="${id}" placeholder="Idée de métier ou projet…" onkeydown="if(event.key==='Enter')event.preventDefault()" style="border-bottom-color:${color}44;" onfocus="this.style.borderBottomColor='${color}'" onblur="this.style.borderBottomColor='${color}44'" oninput="fieldCache['${id}']=this.value;lsSet('${id}',this.value);autoResize(this);updateSVGTexts();scheduleSave();"></textarea></div>`).join('');
 }
 
 // ZONE DATA
@@ -1350,7 +1425,7 @@ window.addEventListener('DOMContentLoaded',()=>{
   // Check for admin mode (?admin=perrine)
   const params=new URLSearchParams(window.location.search);
   if(params.get('admin')==='perrine'){
-    IS_ADMIN=true;
+    IS_ADMIN=true;isAdmin=true;
     // Admin from URL: load client data if ?client=xxx
     const clientParam=params.get('client');
     if(clientParam){
@@ -1381,6 +1456,209 @@ window.addEventListener('DOMContentLoaded',()=>{
   // Show login screen
   document.getElementById('login-screen').style.display='flex';
 });
+
+function collectBackupSectionsOverride(){
+  const get=id=>{const v=currentValue(id);return v==null?'':String(v).trim();};
+  const secs=[];
+  CIRCLE_ORDER.forEach(z=>{
+    const items=[];
+    CIRCLES[z].forEach((id,i)=>{const v=get(id);if(v)items.push({label:'Idée '+(i+1),text:v});});
+    const bs=get(BS_IDS[z]);if(bs)items.push({label:'Mes notes',text:bs});
+    if(items.length)secs.push({name:CIRCLE_LABELS[z],items});
+  });
+  INTER_ORDER.forEach(z=>{
+    const items=[];
+    METIERS_IDS[z].forEach((id,i)=>{const v=get(id);if(v)items.push({label:'Idée '+(i+1),text:v});});
+    if(items.length)secs.push({name:INTER_LABELS[z].replace(/^\S+\s/,''),items});
+  });
+  const fin=[];
+  [['ikigai-sentence','Mon ikigaï'],['ik-q1','Quel fil conducteur vois-tu dans tes réponses ?'],['ik-q2','Comment as-tu envie de formuler ton ikigaï ?'],['ik-q3','Quelles idées de métiers t\'inspirent le plus et pourquoi ?'],['exp-notes','Mes réflexions, intuitions, mots qui reviennent']].forEach(([id,l])=>{const v=get(id);if(v)fin.push({label:l,text:v});});
+  if(fin.length)secs.push({name:'Mon Ikigaï',items:fin});
+  return secs;
+}
+
+
+// ============ SAUVEGARDE PDF AUTOMATIQUE (stockage privé Supabase) ============
+// Après une période d'écriture (au plus une fois par heure), un PDF daté est envoyé dans le dossier privé "reveler-backups".
+const BACKUP_BUCKET = 'reveler-backups';
+const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
+let backupTimer = null;
+
+function backupKey(suffix) { return 'reveler_backup_' + MODULE + '_' + currentClientId + '_' + suffix; }
+function simpleHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return String(h); }
+function safeSegment(s) {
+  return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'client';
+}
+function clientDisplayName() {
+  try { const l = localStorage.getItem('reveler_client_label'); if (l) return l; } catch(e) {}
+  return String(currentClientId || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+// La police standard des PDF ne sait pas écrire les emojis ni certains symboles : on les remplace ou on les retire
+function pdfText(s) {
+  return String(s == null ? '' : s)
+    .replace(/[‘’‛]/g, "'").replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-').replace(/…/g, '...').replace(/[•●▪]/g, '-')
+    .replace(/œ/g, 'oe').replace(/Œ/g, 'OE').replace(/€/g, 'EUR')
+    .replace(/[   ]/g, ' ')
+    .replace(/[^\n\r\t -~¡-ÿ]/g, '');
+}
+
+async function loadJsPdf() {
+  if (window.jspdf && window.jspdf.jsPDF) return window.jspdf.jsPDF;
+  await new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+    s.onload = resolve; s.onerror = reject;
+    document.head.appendChild(s);
+  });
+  return window.jspdf.jsPDF;
+}
+
+function sectionNameFor(el) {
+  const card = el.closest('.exp-card');
+  if (card) {
+    const num = card.querySelector('.exp-num');
+    const nom = card.querySelector('[id$="-nom"]');
+    return (num ? num.textContent.trim() : 'Experience') + (nom && nom.value.trim() ? ' - ' + nom.value.trim() : '');
+  }
+  const tab = el.closest('.tab-content');
+  if (tab) {
+    const btn = Array.from(document.querySelectorAll('.tab-btn')).find(b => (b.getAttribute('onclick') || '').indexOf("'" + tab.id + "'") > -1);
+    if (btn) {
+      const c = btn.cloneNode(true);
+      c.querySelectorAll('.tab-num').forEach(n => n.remove());
+      const t = c.textContent.replace(/\s+/g, ' ').trim();
+      if (t) return t;
+    }
+  }
+  return 'Révéler - Mon Ikigaï';
+}
+
+function fieldLabelFor(el) {
+  let lab = null;
+  const qf = el.closest('.question-field');
+  if (qf) lab = qf.querySelector('.question-label');
+  if (!lab) { const f = el.closest('.field'); if (f) lab = f.querySelector('label'); }
+  let text = lab ? lab.textContent.replace(/\s+/g, ' ').trim() : '';
+  const td = el.closest('td');
+  if (td) {
+    const table = td.closest('table');
+    const th = table ? table.querySelectorAll('thead th')[td.cellIndex] : null;
+    const tr = td.closest('tr');
+    const rowNo = tr ? Array.prototype.indexOf.call(tr.parentNode.children, tr) + 1 : '';
+    const col = th ? th.textContent.replace(/\s+/g, ' ').trim().split(/\s[-—–]\s/)[0] : '';
+    text = (text ? text + ' - ' : '') + 'ligne ' + rowNo + (col ? ' : ' + col : '');
+  }
+  return text || el.getAttribute('placeholder') || el.id;
+}
+
+// Réponses en cours, classées par onglet / expérience, dans l'ordre de la page
+function collectBackupSections() {
+  const sections = [];
+  let current = null;
+  document.querySelectorAll('#main-app textarea, #main-app input[type="text"]').forEach(el => {
+    if (!el.id || el.id.startsWith('login-') || !el.value.trim()) return;
+    const name = sectionNameFor(el);
+    if (!current || current.name !== name) { current = { name: name, items: [] }; sections.push(current); }
+    current.items.push({ label: fieldLabelFor(el), text: el.value });
+  });
+  return sections;
+}
+
+async function buildBackupPdf() {
+  const sections = (typeof collectBackupSectionsOverride === 'function') ? collectBackupSectionsOverride() : collectBackupSections();
+  if (!sections.length) return null;
+  const JsPDF = await loadJsPdf();
+  const doc = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const W = 210, M = 18, CW = W - 2 * M, BOTTOM = 278;
+  const stamp = new Date().toLocaleString('fr-FR');
+  let y = 0;
+  function header() {
+    doc.setFillColor(0, 194, 203); doc.rect(0, 0, W, 20, 'F');
+    doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(12);
+    doc.text(pdfText('Révéler - Mon Ikigaï'), M, 9);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+    doc.text(pdfText(clientDisplayName() + ' - copie de sauvegarde du ' + stamp), M, 15);
+    y = 30;
+  }
+  function ensure(h) { if (y + h > BOTTOM) { doc.addPage(); y = 18; } }
+  header();
+  sections.forEach(sec => {
+    ensure(16);
+    doc.setFillColor(240, 177, 61); doc.rect(M, y, CW, 8, 'F');
+    doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(10);
+    doc.text(doc.splitTextToSize(pdfText(sec.name), CW - 6)[0] || '', M + 3, y + 5.6);
+    y += 13;
+    sec.items.forEach(it => {
+      const labLines = doc.splitTextToSize(pdfText(it.label), CW);
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); doc.setTextColor(0, 140, 148);
+      labLines.forEach(l => { ensure(5); doc.text(l, M, y); y += 4.4; });
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(42, 42, 42);
+      doc.splitTextToSize(pdfText(it.text), CW - 4).forEach(l => { ensure(5); doc.text(l, M + 2, y); y += 4.6; });
+      y += 4;
+    });
+  });
+  const n = doc.getNumberOfPages();
+  for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFontSize(8); doc.setTextColor(130, 130, 130); doc.text('Page ' + i + ' / ' + n, W - M, 290, { align: 'right' }); }
+  return doc.output('blob');
+}
+
+function scheduleBackup() {
+  if (backupTimer || !sb || !currentClientId || !loadOk || isAdmin) return; // isLoading peut encore être vrai ici : runBackup revérifie plus tard
+  let last = 0;
+  try { last = Number(localStorage.getItem(backupKey('at')) || 0); } catch(e) {}
+  const wait = Math.max(30000, last + BACKUP_MIN_GAP_MS - Date.now());
+  backupTimer = setTimeout(runBackup, wait);
+}
+
+async function runBackup() {
+  backupTimer = null;
+  if (!canWrite()) return;
+  const snapshot = collectData();
+  if (!hasContent(snapshot)) return;
+  const h = simpleHash(JSON.stringify(snapshot));
+  try { if (localStorage.getItem(backupKey('hash')) === h) return; } catch(e) {}
+  try {
+    const blob = await buildBackupPdf();
+    if (!blob) return;
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    const name = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '_' + p(d.getHours()) + 'h' + p(d.getMinutes()) + '.pdf';
+    const path = safeSegment(currentClientId) + '/' + MODULE + '/' + name;
+    const { error } = await sb.storage.from(BACKUP_BUCKET).upload(path, blob, { contentType: 'application/pdf', upsert: false });
+    if (!error) { try { localStorage.setItem(backupKey('at'), String(Date.now())); localStorage.setItem(backupKey('hash'), h); } catch(e) {} }
+  } catch(e) {}
+}
+
+
+// ============ CHAMPS QUI S'AGRANDISSENT AVEC LEUR TEXTE (smartphone, rotation, chargement des polices) ============
+(function () {
+  const widths = new WeakMap();
+  function grow(el) {
+    if (!el || el.tagName !== 'TEXTAREA' || el.offsetParent === null) return;
+    el.style.height = 'auto';
+    el.style.height = (el.scrollHeight + 2) + 'px';
+  }
+  function growAll() { document.querySelectorAll('textarea').forEach(grow); }
+  window.revelerGrowAll = growAll;
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(entries => entries.forEach(e => {
+      const w = Math.round(e.contentRect.width);
+      if (widths.get(e.target) !== w) { widths.set(e.target, w); grow(e.target); }
+    }));
+    const watch = el => { if (el.tagName === 'TEXTAREA' && !el.__rvGrow) { el.__rvGrow = 1; ro.observe(el); } };
+    document.querySelectorAll('textarea').forEach(watch);
+    new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(n => {
+      if (n.nodeType !== 1) return;
+      watch(n);
+      if (n.querySelectorAll) n.querySelectorAll('textarea').forEach(watch);
+    }))).observe(document.body, { childList: true, subtree: true });
+  }
+  window.addEventListener('resize', growAll);
+  window.addEventListener('orientationchange', () => setTimeout(growAll, 250));
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(growAll);
+  window.addEventListener('load', () => setTimeout(growAll, 300));
+})();
 </script>
 </body>
 </html>

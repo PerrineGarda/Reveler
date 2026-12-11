@@ -725,52 +725,108 @@ const MODULE = 'anime';
 let sb = null;
 let currentClientId = null;
 let saveTimer = null;
+let isLoading = false;   // bloque les sauvegardes pendant le chargement initial
+let loadOk = false;      // vrai seulement quand les réponses ont bien été relues depuis Supabase
+let isAdmin = false;     // la vue admin est en lecture seule : elle n'écrit jamais
+let remoteBase = {};     // ce que cet onglet sait de Supabase (chargement + ses propres modifications)
 
 function initSupabase() {
   if (!sb) try { sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY); } catch(e) { sb = null; }
 }
 initSupabase();
 
+function localKey() { return 'reveler_' + MODULE + '_' + currentClientId; }
+
+// On n'écrit nulle part tant que les réponses existantes n'ont pas été relues avec succès
+function canWrite() { return !!sb && !!currentClientId && loadOk && !isAdmin && !isLoading; }
+
 function collectData() {
   const data = {};
-  document.querySelectorAll('input[type="text"], textarea').forEach(el => {
+  document.querySelectorAll('textarea, input[type="text"]').forEach(el => {
     if (el.id) data[el.id] = el.value;
   });
+
   return data;
 }
 
-async function pushToSupabase(data) {
-  if (!sb || !currentClientId) return;
+// Champs réellement modifiés par la personne depuis le dernier état connu de Supabase
+function changedFields() {
+  const changed = {};
+  document.querySelectorAll('textarea, input[type="text"]').forEach(el => {
+    if (!el.id) return;
+    const was = (typeof remoteBase[el.id] === 'string') ? remoteBase[el.id] : '';
+    if (el.value === was) return;
+    if (el.id.startsWith('login-') && el.value.trim() === '') return; // jamais de vide sur les champs d'identité
+    changed[el.id] = el.value;
+  });
+  return changed;
+}
+
+const removedIds = new Set(); // champs supprimés volontairement par la personne (ex. une expérience supprimée)
+
+function hasPending() { return Object.keys(changedFields()).length > 0 || removedIds.size > 0; }
+
+function mergedPayload(base, changed) {
+  const m = Object.assign({}, base, changed, {});
+  removedIds.forEach(k => { delete m[k]; });
+  return m;
+}
+
+async function fetchRemote(clientId) {
+  if (!sb) return { ok: false, data: null };
   try {
-    await sb.from('reveler_responses').upsert({
-      client_id: currentClientId, module: MODULE, data: data,
+    const { data, error } = await sb.from('reveler_responses')
+      .select('data').eq('client_id', clientId).eq('module', MODULE).maybeSingle();
+    if (error) return { ok: false, data: null };
+    return { ok: true, data: data ? data.data : null };
+  } catch(e) { return { ok: false, data: null }; }
+}
+
+// Écrit uniquement les champs modifiés, par-dessus la version la plus récente de Supabase
+async function pushToSupabase() {
+  if (!canWrite()) return;
+  const changed = changedFields();
+  if (Object.keys(changed).length === 0 && removedIds.size === 0) return;
+  const latest = await fetchRemote(currentClientId);
+  if (!latest.ok) return; // impossible de relire : on n'écrit pas à l'aveugle
+  const merged = mergedPayload(latest.data || remoteBase, changed);
+  if (!hasContent(merged)) return;
+  try {
+    const { error } = await sb.from('reveler_responses').upsert({
+      client_id: currentClientId, module: MODULE, data: merged,
       updated_at: new Date().toISOString()
     }, { onConflict: 'client_id,module' });
+    if (!error) {
+      remoteBase = Object.assign({}, remoteBase, changed);
+      removedIds.forEach(k => { delete remoteBase[k]; });
+      removedIds.clear();
+      scheduleBackup();
+    }
   } catch(e) {}
 }
 
 async function saveData() {
-  const data = collectData();
-  try { localStorage.setItem('reveler_anime', JSON.stringify(data)); } catch(e) {}
-  if (sb && currentClientId) {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => pushToSupabase(data), 800);
-  }
+  if (!canWrite()) return;
+  try { localStorage.setItem(localKey(), JSON.stringify(collectData())); } catch(e) {}
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(pushToSupabase, 800);
 }
 
 // Sauvegarde forcée avant impression (Ctrl+P / Enregistrer en PDF)
 window.addEventListener('beforeprint', () => {
-  if (!currentClientId) return;
   clearTimeout(saveTimer);
-  pushToSupabase(collectData());
+  pushToSupabase();
 });
 
-// Sauvegarde forcée quand le client quitte la page
-window.addEventListener('beforeunload', () => {
-  if (!currentClientId) return;
-  const data = collectData();
-  try { localStorage.setItem('reveler_anime', JSON.stringify(data)); } catch(e) {}
-  const payload = JSON.stringify([{ client_id: currentClientId, module: MODULE, data: data, updated_at: new Date().toISOString() }]);
+// Sauvegarde forcée quand la personne quitte la page : uniquement s'il reste des modifications non envoyées
+function flushOnExit() {
+  if (!canWrite()) return;
+  const changed = changedFields();
+  if (Object.keys(changed).length === 0 && removedIds.size === 0) return;
+  const merged = mergedPayload(remoteBase, changed);
+  if (!hasContent(merged)) return;
+  try { localStorage.setItem(localKey(), JSON.stringify(collectData())); } catch(e) {}
+  const payload = JSON.stringify([{ client_id: currentClientId, module: MODULE, data: merged, updated_at: new Date().toISOString() }]);
   try {
     fetch(`${SUPABASE_URL}/rest/v1/reveler_responses?on_conflict=client_id,module`, {
       method: 'POST', keepalive: true,
@@ -778,17 +834,9 @@ window.addEventListener('beforeunload', () => {
       body: payload
     });
   } catch(e) {}
-});
-
-async function loadDataFromSupabase(clientId) {
-  if (!sb) return null;
-  try {
-    const { data, error } = await sb.from('reveler_responses')
-      .select('data').eq('client_id', clientId).eq('module', MODULE).maybeSingle();
-    if (error || !data) return null;
-    return data.data;
-  } catch(e) { return null; }
 }
+window.addEventListener('beforeunload', flushOnExit);
+window.addEventListener('pagehide', flushOnExit);
 
 async function listClients() {
   if (!sb) return [];
@@ -800,7 +848,7 @@ async function listClients() {
   } catch(e) { return []; }
 }
 
-function loginUser() {
+async function loginUser() {
   const prenom = document.getElementById('login-prenom').value.trim();
   const nom = document.getElementById('login-nom').value.trim();
   if (!prenom || !nom) { document.getElementById('login-error').style.display = 'block'; return; }
@@ -811,190 +859,104 @@ function loginUser() {
   document.getElementById('main-app').style.display = 'block';
   const ht = document.querySelector('.header-title');
   if (ht) ht.textContent = 'Ce qui m\'anime — ' + prenom + ' ' + nom;
-  initAndLoad();
+  isLoading = true;
+  await initAndLoad();
+  isLoading = false;
+  if (loadOk) saveData(); // repousse un éventuel brouillon local récupéré
 }
 
 function hasContent(data) {
+  // Vérifie qu'il y a au moins une réponse non-vide (hors champs système)
   return Object.entries(data).some(([k, v]) => !k.startsWith('_') && k !== 'login-nom' && k !== 'login-prenom' && typeof v === 'string' && v.trim() !== '');
+}
+
+// Brouillon local de CE client uniquement (ancienne clé partagée acceptée seulement si le nom correspond)
+function localDraft() {
+  try {
+    const own = localStorage.getItem(localKey());
+    if (own) { const p = JSON.parse(own); if (hasContent(p)) return p; }
+    const legacy = localStorage.getItem('reveler_anime');
+    if (legacy) {
+      const p = JSON.parse(legacy);
+      const id = ((p['login-prenom'] || '').trim() + '_' + (p['login-nom'] || '').trim()).toLowerCase().replace(/\s+/g, '_');
+      if (id === currentClientId && hasContent(p)) return p;
+    }
+  } catch(e) {}
+  return null;
+}
+
+function setLoadError(on) {
+  let b = document.getElementById('load-error');
+  if (on && !b) {
+    b = document.createElement('div');
+    b.id = 'load-error';
+    b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;background:#fff3cd;color:#5c4400;padding:.8rem 1rem;text-align:center;font:500 .85rem Poppins,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.15)';
+    b.innerHTML = 'Impossible de récupérer tes réponses pour le moment. Elles sont en sécurité : n\'écris rien pour l\'instant. <button id="load-retry" style="margin-left:.6rem;padding:.3rem .8rem;border:0;border-radius:6px;background:#00c2cb;color:#fff;cursor:pointer;font-family:inherit">Réessayer</button>';
+    document.body.appendChild(b);
+    document.getElementById('load-retry').onclick = async () => {
+      isLoading = true; await initAndLoad(); isLoading = false;
+    };
+  } else if (!on && b) { b.remove(); }
+  if (!isAdmin) document.querySelectorAll('#main-app textarea, #main-app input').forEach(el => { el.readOnly = on; });
 }
 
 async function initAndLoad() {
   initSupabase();
-  if (currentClientId) {
-    const remoteData = await loadDataFromSupabase(currentClientId);
-    if (remoteData && hasContent(remoteData)) { applyData(remoteData); return; }
+  loadOk = false;
+  if (!currentClientId) return;
+  let r = await fetchRemote(currentClientId);
+  if (!r.ok) { await new Promise(res => setTimeout(res, 1500)); r = await fetchRemote(currentClientId); }
+  if (!r.ok) { setLoadError(true); return; } // loadOk reste faux : aucune écriture possible
+  if (r.data && hasContent(r.data)) {
+    applyData(r.data);
+    remoteBase = r.data;
+  } else {
+    remoteBase = r.data || {};
+    const draft = localDraft();
+    if (draft) applyData(draft);
   }
-  try {
-    const raw = localStorage.getItem('reveler_anime');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (hasContent(parsed)) applyData(parsed);
-    }
-  } catch(e) {}
+  loadOk = true;
+  setLoadError(false);
+  if (hasContent(remoteBase)) scheduleBackup();
 }
 
 function applyData(data) {
+  const prev = isLoading;
+  isLoading = true;
   Object.entries(data).forEach(([id, val]) => {
     if (id.startsWith('_')) return;
     const el = document.getElementById(id);
     if (el && val !== undefined && val !== null) { el.value = val; autoResize(el); }
   });
+  isLoading = prev;
 }
+
 
 async function loadAdminClient() {
   const sel = document.getElementById('admin-client-select');
   const clientId = sel.value;
   if (!clientId) return;
+  isAdmin = true; // lecture seule : plus aucune écriture possible depuis cette page
   const banner = document.getElementById('admin-banner');
   banner.style.display = 'block'; banner.textContent = 'Chargement...';
-  const remoteData = await loadDataFromSupabase(clientId);
-  if (!remoteData) { banner.textContent = 'Aucune donnée trouvée.'; return; }
+  const r = await fetchRemote(clientId);
+  if (!r.ok || !r.data) { banner.textContent = r.ok ? 'Aucune donnée trouvée.' : 'Chargement impossible, réessaie dans un instant.'; return; }
   currentClientId = clientId;
   document.getElementById('admin-screen').style.display = 'none';
   document.getElementById('main-app').style.display = 'block';
   const label = clientId.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
   const ht = document.querySelector('.header-title');
   if (ht) ht.innerHTML = 'Ce qui m\'anime — <span style="color:#f0b13d">' + label + '</span> <span style="font-size:0.7rem;background:#f0b13d;color:white;padding:0.1rem 0.4rem;border-radius:4px;">ADMIN</span>';
-  applyData(remoteData);
+  applyData(r.data);
+  document.querySelectorAll('#main-app textarea, #main-app input').forEach(el => { el.readOnly = true; el.style.background = '#fafaf7'; });
 }
 
-
-// ============ PDF DOWNLOAD ============
-async function downloadPDF() {
-  if (!window.jspdf) {
-    await new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
-      script.onload = resolve;
-      script.onerror = reject;
-      document.head.appendChild(script);
-    });
-  }
-
-  const { jsPDF } = window.jspdf;
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-
-  const teal = [0, 194, 203];
-  const gold = [240, 177, 61];
-  const dark = [42, 42, 42];
-  const mid = [107, 107, 107];
-  const bgLight = [245, 239, 230];
-  const white = [255, 255, 255];
-
-  const pageW = 210;
-  const margin = 18;
-  const contentW = pageW - margin * 2;
-  const now = new Date();
-  const dateStr = now.toLocaleDateString('fr-FR');
-  let y = 0;
-  let pageNum = 1;
-
-  function addPage() {
-    doc.addPage(); pageNum++; y = 20;
-    doc.setFontSize(8); doc.setTextColor(...mid);
-    doc.text('Révéler — Aller vers ce qui m\'anime', margin, 290);
-    doc.text(`Page ${pageNum}`, pageW - margin, 290, { align: 'right' });
-  }
-  function checkY(needed) { if (y + needed > 272) addPage(); }
-
-  function drawHeader() {
-    doc.setFillColor(...teal);
-    doc.rect(0, 0, pageW, 22, 'F');
-    doc.setFontSize(13); doc.setFont('helvetica', 'bold'); doc.setTextColor(...white);
-    doc.text('Révéler — Aller vers ce qui m\'anime', margin, 14);
-    doc.setFontSize(8); doc.setFont('helvetica', 'normal');
-    doc.text('Date : ' + dateStr, pageW - margin, 14, { align: 'right' });
-    doc.setFontSize(8); doc.setTextColor(...mid);
-    doc.text('Révéler — Aller vers ce qui m\'anime', margin, 290);
-    doc.text('Page 1', pageW - margin, 290, { align: 'right' });
-    y = 32;
-  }
-
-  function sectionTitle(text) {
-    checkY(14);
-    doc.setFillColor(...teal);
-    doc.rect(margin, y, contentW, 9, 'F');
-    doc.setFontSize(10); doc.setFont('helvetica', 'bold'); doc.setTextColor(...white);
-    doc.text(text, margin + 4, y + 6.2);
-    y += 13;
-  }
-
-  function fieldLabel(text) {
-    checkY(8);
-    doc.setFontSize(8.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(...teal);
-    doc.text('✦  ' + text, margin, y);
-    y += 5;
-  }
-
-  function fieldValue(text) {
-    if (!text || !text.trim()) return;
-    const lines = doc.splitTextToSize(text, contentW - 6);
-    const boxH = lines.length * 5 + 6;
-    checkY(boxH + 2);
-    doc.setFillColor(...bgLight);
-    doc.roundedRect(margin, y, contentW, boxH, 2, 2, 'F');
-    doc.setFontSize(8.5); doc.setFont('helvetica', 'normal'); doc.setTextColor(...dark);
-    doc.text(lines, margin + 3, y + 4.5);
-    y += boxH + 4;
-  }
-
-  function conscienceBlock(label, text) {
-    if (!text || !text.trim()) return;
-    const lines = doc.splitTextToSize(text, contentW - 8);
-    const boxH = lines.length * 5 + 10;
-    checkY(boxH + 4);
-    doc.setFillColor(254, 246, 231);
-    doc.roundedRect(margin, y, contentW, boxH, 2, 2, 'F');
-    doc.setFillColor(...gold); doc.rect(margin, y, 3, boxH, 'F');
-    doc.setFontSize(8); doc.setFont('helvetica', 'bold'); doc.setTextColor(200, 134, 10);
-    doc.text('🌱 ' + label, margin + 6, y + 5.5);
-    doc.setFont('helvetica', 'normal'); doc.setTextColor(...dark);
-    doc.text(lines, margin + 6, y + 10.5);
-    y += boxH + 5;
-  }
-
-  drawHeader();
-  sectionTitle('CE QUI M\'ANIME — LES ACTIVITÉS');
-
-  const acts = [
-    ['Activités que j\'aime', 't3q1'],
-    ['Activités qui me vident', 't3q2'],
-    ['Ce que j\'aimais faire plus jeune', 't3q3'],
-    ['Activités que je rêve de tester', 't3q4'],
-    ['Missions aimées en expériences pro', 't3q5'],
-    ['Missions que j\'aimerais faire', 't3q6'],
-    ['Missions qui me pesaient', 't3q7'],
-  ];
-  acts.forEach(([label, id]) => {
-    const val = document.getElementById(id)?.value || '';
-    if (val) { fieldLabel(label); fieldValue(val); }
-  });
-
-  checkY(10);
-  doc.setFontSize(9); doc.setFont('helvetica', 'bold'); doc.setTextColor(...dark);
-  doc.text('Les expériences', margin, y); y += 7;
-
-  const exps = [
-    ['5 expériences que j\'ai aimé vivre', 't3q8'],
-    ['Expériences de ma semaine idéale', 't3q9'],
-    ['5 expériences que je n\'ai pas aimé vivre', 't3q10'],
-    ['Expériences à éviter', 't3q11'],
-  ];
-  exps.forEach(([label, id]) => {
-    const val = document.getElementById(id)?.value || '';
-    if (val) { fieldLabel(label); fieldValue(val); }
-  });
-
-  conscienceBlock('Prises de conscience', document.getElementById('conscience-3a')?.value || '');
-  conscienceBlock('Ce que je veux décider', document.getElementById('conscience-3b')?.value || '');
-
-  doc.save('Reveler-CeQuiMAnime-' + dateStr.replace(/\//g, '-') + '.pdf');
-}
 
 // ============ INIT ============
 window.addEventListener('load', async () => {
   const params = new URLSearchParams(window.location.search);
   if (params.get('admin') === 'perrine') {
+    isAdmin = true;
     initSupabase();
     document.getElementById('main-app').style.display = 'none';
     document.getElementById('login-screen').style.display = 'none';
@@ -1018,13 +980,199 @@ window.addEventListener('load', async () => {
     document.getElementById('main-app').style.display = 'block';
     if (savedLabel) { const ht = document.querySelector('.header-title'); if (ht) ht.textContent = 'Ce qui m\'anime — ' + savedLabel; }
     document.querySelectorAll('textarea').forEach(autoResize);
+    isLoading = true;
     await initAndLoad();
+    isLoading = false;
+    if (loadOk) saveData(); // repousse un éventuel brouillon local récupéré
   } else {
     document.getElementById('main-app').style.display = 'none';
     document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('admin-screen').style.display = 'none';
   }
 });
+
+
+// ============ SAUVEGARDE PDF AUTOMATIQUE (stockage privé Supabase) ============
+// Après une période d'écriture (au plus une fois par heure), un PDF daté est envoyé dans le dossier privé "reveler-backups".
+const BACKUP_BUCKET = 'reveler-backups';
+const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
+let backupTimer = null;
+
+function backupKey(suffix) { return 'reveler_backup_' + MODULE + '_' + currentClientId + '_' + suffix; }
+function simpleHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return String(h); }
+function safeSegment(s) {
+  return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'client';
+}
+function clientDisplayName() {
+  try { const l = localStorage.getItem('reveler_client_label'); if (l) return l; } catch(e) {}
+  return String(currentClientId || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+// La police standard des PDF ne sait pas écrire les emojis ni certains symboles : on les remplace ou on les retire
+function pdfText(s) {
+  return String(s == null ? '' : s)
+    .replace(/[‘’‛]/g, "'").replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-').replace(/…/g, '...').replace(/[•●▪]/g, '-')
+    .replace(/œ/g, 'oe').replace(/Œ/g, 'OE').replace(/€/g, 'EUR')
+    .replace(/[   ]/g, ' ')
+    .replace(/[^\n\r\t -~¡-ÿ]/g, '');
+}
+
+async function loadJsPdf() {
+  if (window.jspdf && window.jspdf.jsPDF) return window.jspdf.jsPDF;
+  await new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+    s.onload = resolve; s.onerror = reject;
+    document.head.appendChild(s);
+  });
+  return window.jspdf.jsPDF;
+}
+
+function sectionNameFor(el) {
+  const card = el.closest('.exp-card');
+  if (card) {
+    const num = card.querySelector('.exp-num');
+    const nom = card.querySelector('[id$="-nom"]');
+    return (num ? num.textContent.trim() : 'Experience') + (nom && nom.value.trim() ? ' - ' + nom.value.trim() : '');
+  }
+  const tab = el.closest('.tab-content');
+  if (tab) {
+    const btn = Array.from(document.querySelectorAll('.tab-btn')).find(b => (b.getAttribute('onclick') || '').indexOf("'" + tab.id + "'") > -1);
+    if (btn) {
+      const c = btn.cloneNode(true);
+      c.querySelectorAll('.tab-num').forEach(n => n.remove());
+      const t = c.textContent.replace(/\s+/g, ' ').trim();
+      if (t) return t;
+    }
+  }
+  return "Révéler - Ce qui m'anime";
+}
+
+function fieldLabelFor(el) {
+  let lab = null;
+  const qf = el.closest('.question-field');
+  if (qf) lab = qf.querySelector('.question-label');
+  if (!lab) { const f = el.closest('.field'); if (f) lab = f.querySelector('label'); }
+  let text = lab ? lab.textContent.replace(/\s+/g, ' ').trim() : '';
+  const td = el.closest('td');
+  if (td) {
+    const table = td.closest('table');
+    const th = table ? table.querySelectorAll('thead th')[td.cellIndex] : null;
+    const tr = td.closest('tr');
+    const rowNo = tr ? Array.prototype.indexOf.call(tr.parentNode.children, tr) + 1 : '';
+    const col = th ? th.textContent.replace(/\s+/g, ' ').trim().split(/\s[-—–]\s/)[0] : '';
+    text = (text ? text + ' - ' : '') + 'ligne ' + rowNo + (col ? ' : ' + col : '');
+  }
+  return text || el.getAttribute('placeholder') || el.id;
+}
+
+// Réponses en cours, classées par onglet / expérience, dans l'ordre de la page
+function collectBackupSections() {
+  const sections = [];
+  let current = null;
+  document.querySelectorAll('#main-app textarea, #main-app input[type="text"]').forEach(el => {
+    if (!el.id || el.id.startsWith('login-') || !el.value.trim()) return;
+    const name = sectionNameFor(el);
+    if (!current || current.name !== name) { current = { name: name, items: [] }; sections.push(current); }
+    current.items.push({ label: fieldLabelFor(el), text: el.value });
+  });
+  return sections;
+}
+
+async function buildBackupPdf() {
+  const sections = (typeof collectBackupSectionsOverride === 'function') ? collectBackupSectionsOverride() : collectBackupSections();
+  if (!sections.length) return null;
+  const JsPDF = await loadJsPdf();
+  const doc = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const W = 210, M = 18, CW = W - 2 * M, BOTTOM = 278;
+  const stamp = new Date().toLocaleString('fr-FR');
+  let y = 0;
+  function header() {
+    doc.setFillColor(0, 194, 203); doc.rect(0, 0, W, 20, 'F');
+    doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(12);
+    doc.text(pdfText("Révéler - Ce qui m'anime"), M, 9);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+    doc.text(pdfText(clientDisplayName() + ' - copie de sauvegarde du ' + stamp), M, 15);
+    y = 30;
+  }
+  function ensure(h) { if (y + h > BOTTOM) { doc.addPage(); y = 18; } }
+  header();
+  sections.forEach(sec => {
+    ensure(16);
+    doc.setFillColor(240, 177, 61); doc.rect(M, y, CW, 8, 'F');
+    doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(10);
+    doc.text(doc.splitTextToSize(pdfText(sec.name), CW - 6)[0] || '', M + 3, y + 5.6);
+    y += 13;
+    sec.items.forEach(it => {
+      const labLines = doc.splitTextToSize(pdfText(it.label), CW);
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); doc.setTextColor(0, 140, 148);
+      labLines.forEach(l => { ensure(5); doc.text(l, M, y); y += 4.4; });
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(42, 42, 42);
+      doc.splitTextToSize(pdfText(it.text), CW - 4).forEach(l => { ensure(5); doc.text(l, M + 2, y); y += 4.6; });
+      y += 4;
+    });
+  });
+  const n = doc.getNumberOfPages();
+  for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFontSize(8); doc.setTextColor(130, 130, 130); doc.text('Page ' + i + ' / ' + n, W - M, 290, { align: 'right' }); }
+  return doc.output('blob');
+}
+
+function scheduleBackup() {
+  if (backupTimer || !sb || !currentClientId || !loadOk || isAdmin) return; // isLoading peut encore être vrai ici : runBackup revérifie plus tard
+  let last = 0;
+  try { last = Number(localStorage.getItem(backupKey('at')) || 0); } catch(e) {}
+  const wait = Math.max(30000, last + BACKUP_MIN_GAP_MS - Date.now());
+  backupTimer = setTimeout(runBackup, wait);
+}
+
+async function runBackup() {
+  backupTimer = null;
+  if (!canWrite()) return;
+  const snapshot = collectData();
+  if (!hasContent(snapshot)) return;
+  const h = simpleHash(JSON.stringify(snapshot));
+  try { if (localStorage.getItem(backupKey('hash')) === h) return; } catch(e) {}
+  try {
+    const blob = await buildBackupPdf();
+    if (!blob) return;
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    const name = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '_' + p(d.getHours()) + 'h' + p(d.getMinutes()) + '.pdf';
+    const path = safeSegment(currentClientId) + '/' + MODULE + '/' + name;
+    const { error } = await sb.storage.from(BACKUP_BUCKET).upload(path, blob, { contentType: 'application/pdf', upsert: false });
+    if (!error) { try { localStorage.setItem(backupKey('at'), String(Date.now())); localStorage.setItem(backupKey('hash'), h); } catch(e) {} }
+  } catch(e) {}
+}
+
+
+// ============ CHAMPS QUI S'AGRANDISSENT AVEC LEUR TEXTE (smartphone, rotation, chargement des polices) ============
+(function () {
+  const widths = new WeakMap();
+  function grow(el) {
+    if (!el || el.tagName !== 'TEXTAREA' || el.offsetParent === null) return;
+    el.style.height = 'auto';
+    el.style.height = (el.scrollHeight + 2) + 'px';
+  }
+  function growAll() { document.querySelectorAll('textarea').forEach(grow); }
+  window.revelerGrowAll = growAll;
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(entries => entries.forEach(e => {
+      const w = Math.round(e.contentRect.width);
+      if (widths.get(e.target) !== w) { widths.set(e.target, w); grow(e.target); }
+    }));
+    const watch = el => { if (el.tagName === 'TEXTAREA' && !el.__rvGrow) { el.__rvGrow = 1; ro.observe(el); } };
+    document.querySelectorAll('textarea').forEach(watch);
+    new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(n => {
+      if (n.nodeType !== 1) return;
+      watch(n);
+      if (n.querySelectorAll) n.querySelectorAll('textarea').forEach(watch);
+    }))).observe(document.body, { childList: true, subtree: true });
+  }
+  window.addEventListener('resize', growAll);
+  window.addEventListener('orientationchange', () => setTimeout(growAll, 250));
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(growAll);
+  window.addEventListener('load', () => setTimeout(growAll, 300));
+})();
 </script>
 </div><!-- /main-app -->
 </body>
